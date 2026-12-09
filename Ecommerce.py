@@ -16,17 +16,32 @@ LEGB scope rules (Local, Enclosing, Global, Built-in) used on purpose:
                   updates `seen_ids` / `results` that belong to its parent
     - Local     : every other variable lives inside its own function
 
-Revenue definition: revenue = subtotal - discount for PAID orders.
-Shipping is reported separately ("shipping collected").
+Revenue definition: revenue = subtotal - discount + shipping for PAID orders
+(the total the customer paid). The shipping part is also shown on its own
+as "shipping collected". Pending and rejected orders add nothing.
+
+Money: all calculations use whole cents (integers) with Decimal rounding
+(ROUND_HALF_UP), so there is no floating-point drift. Amounts are converted
+back to dollars only when they are stored in results.
+
+Duplicate protection: only successfully processed PAID orders are remembered
+in a set of order IDs. Pass the same set to later process_all_orders() calls
+to keep protecting against duplicates across calls.
 """
+
+from decimal import Decimal, ROUND_HALF_UP
 
 # ---------------------------------------------------------------------------
 # Read-only constants (Global scope). Nothing below is ever modified.
 # ---------------------------------------------------------------------------
-DISCOUNT_TIERS = ((1000, 0.15), (500, 0.10), (200, 0.05))  # (min subtotal, rate)
+# Discount rules: (minimum subtotal in dollars, discount rate), highest first
+DISCOUNT_TIERS = ((1000, 0.15), (500, 0.10), (200, 0.05))
+# Shipping rules: free at or above FREE_SHIPPING_MIN, otherwise SHIPPING_FEE
 FREE_SHIPPING_MIN = 500
 SHIPPING_FEE = 20
+# Products with stock at or below this number are reported as low stock
 LOW_STOCK_THRESHOLD = 10
+CENTS_PER_DOLLAR = 100
 VALID_PAYMENT_STATUSES = {"paid", "pending"}
 DEFAULT_OPTIONS = {"include_shipping": True, "apply_discount": True}
 
@@ -74,8 +89,8 @@ def is_positive_int(value):
 
 
 def is_valid_price(value):
-    # 0 < value < infinity is False for NaN, zero, negatives and infinity
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
+    # 0 <= value < infinity is False for NaN, negatives and infinity (zero is allowed)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf")
 
 
 def is_valid_stock(value):
@@ -142,6 +157,9 @@ def validate_items(items, inventory):
         quantity = item.get("quantity")
         if not isinstance(product_id, str) or product_id not in inventory:
             errors.append(f"Item {position}: unknown product ID {product_id!r}")
+        elif validate_product(product_id, inventory[product_id]):
+            # bad price/stock must never lead to a paid order or a stock change
+            errors.append(f"Item {position}: product {product_id} has invalid catalog data")
         elif not is_positive_int(quantity):
             errors.append(f"Item {position}: quantity must be a positive whole number, got {quantity!r}")
         else:
@@ -180,14 +198,34 @@ def validate_order(order, inventory, seen_ids):
 # ---------------------------------------------------------------------------
 # 3. Calculations
 # ---------------------------------------------------------------------------
+def round_half_up(value):
+    """Round a Decimal to a whole number, halves always go up (e.g. 1000.5 -> 1001)."""
+    return int(value.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def to_cents(amount):
+    """Convert dollars (int or float) to whole cents. str() keeps 0.1 as 0.1."""
+    exact = Decimal(amount) if isinstance(amount, int) else Decimal(str(amount))
+    return round_half_up(exact * CENTS_PER_DOLLAR)
+
+
+def to_dollars(cents):
+    return cents / CENTS_PER_DOLLAR
+
+
 def add_money(*amounts):
-    """*args helper: add any number of money amounts, rounded to cents."""
-    return round(sum(amounts), 2)
+    """*args helper: add any number of money amounts exactly (in cents)."""
+    return to_dollars(sum(to_cents(amount) for amount in amounts))
+
+
+def calculate_subtotal_cents(units, inventory):
+    """price x quantity for every product, in cents. Unit price is rounded to cents first."""
+    return sum(to_cents(inventory[pid]["price"]) * qty for pid, qty in units.items())
 
 
 def calculate_subtotal(units, inventory):
-    """Sum of price x quantity for every product in the order."""
-    return add_money(*[inventory[pid]["price"] * qty for pid, qty in units.items()])
+    """Sum of price x quantity for every product in the order (dollars)."""
+    return to_dollars(calculate_subtotal_cents(units, inventory))
 
 
 def get_discount_rate(subtotal):
@@ -206,16 +244,18 @@ def empty_amounts():
 
 
 def calculate_order_amounts(units, inventory, include_shipping=True, apply_discount=True):
-    subtotal = calculate_subtotal(units, inventory)
-    discount = round(subtotal * get_discount_rate(subtotal), 2) if apply_discount else 0.0
-    shipping = float(get_shipping_cost(subtotal)) if include_shipping else 0.0
-    revenue = round(subtotal - discount, 2)
+    subtotal_cents = calculate_subtotal_cents(units, inventory)
+    subtotal = to_dollars(subtotal_cents)
+    rate = Decimal(str(get_discount_rate(subtotal)))  # str() keeps 0.15 exactly 0.15
+    discount_cents = round_half_up(rate * subtotal_cents) if apply_discount else 0
+    shipping_cents = to_cents(get_shipping_cost(subtotal)) if include_shipping else 0
+    revenue_cents = subtotal_cents - discount_cents
     return {
         "subtotal": subtotal,
-        "discount": discount,
-        "shipping": shipping,
-        "revenue": revenue,
-        "total": add_money(revenue, shipping),
+        "discount": to_dollars(discount_cents),
+        "shipping": to_dollars(shipping_cents),
+        "revenue": to_dollars(revenue_cents),
+        "total": to_dollars(revenue_cents + shipping_cents),
     }
 
 
@@ -227,7 +267,7 @@ def read_options(options):
     settings = dict(DEFAULT_OPTIONS)
     for key, value in options.items():
         if key not in DEFAULT_OPTIONS:
-            raise ValueError(f"Unknown option: {key!r}")
+            raise ValueError(f"Unknown option: {key!r} (valid options: {', '.join(DEFAULT_OPTIONS)})")
         if not isinstance(value, bool):
             raise ValueError(f"Option {key!r} must be True or False, got {value!r}")
         settings[key] = value
@@ -244,9 +284,10 @@ def describe_order(order):
             customer if non_empty_text(customer) else "UNKNOWN")
 
 
-def make_result(order_id, customer, status, errors, units, amounts):
+def make_result(order_id, customer, status, errors, units, amounts, items=None):
     result = {"order_id": order_id, "customer": customer, "status": status,
-              "errors": errors, "units": units}
+              "errors": errors, "units": units,
+              "items": items if items is not None else []}
     result.update(amounts)
     return result
 
@@ -260,8 +301,9 @@ def process_order(order, inventory, seen_ids, **options):
     """
     Process ONE order. Options (**kwargs): include_shipping, apply_discount.
     - rejected: any validation error -> no stock change, no money
-    - pending : valid but unpaid     -> no stock change, no revenue
-    - paid    : valid and paid       -> stock reduced, amounts calculated
+    - pending : valid but unpaid     -> no stock change, no revenue, ID NOT remembered
+    - paid    : valid and paid       -> stock reduced, amounts calculated, ID remembered
+    seen_ids holds the IDs of orders that were successfully processed (paid).
     """
     settings = read_options(options)
     errors, units, status = validate_order(order, inventory, seen_ids)
@@ -270,27 +312,38 @@ def process_order(order, inventory, seen_ids, **options):
     if errors:
         return make_result(order_id, customer, "rejected", errors, {}, empty_amounts())
 
+    # The order is valid here, so every item is a dictionary. Copy each one so
+    # later changes to the caller's order cannot change this result.
+    items = [dict(item) for item in order["items"]]
     amounts = empty_amounts()
     if status == "paid":
         amounts = calculate_order_amounts(units, inventory, **settings)
         reduce_stock(units, inventory)
-    seen_ids.add(order_id)  # remembered, so the same ID can never reduce stock twice
-    return make_result(order_id, customer, status, [], units, amounts)
+        seen_ids.add(order_id)  # only a paid order is "processed": the ID can never be paid twice
+    return make_result(order_id, customer, status, [], units, amounts, items)
 
 
-def process_all_orders(inventory, orders, **options):
-    """Process a list of orders in order. Returns a list of result dictionaries."""
+def process_all_orders(inventory, orders, processed_ids=None, **options):
+    """
+    Process a list of orders in order. Returns a list of result dictionaries.
+    processed_ids: optional set of already-processed (paid) order IDs. Pass the
+    same set on every call to also reject duplicates across calls; it is updated here.
+    """
     read_options(options)  # fail early on bad options, even with no orders
+    if not isinstance(inventory, dict):
+        raise ValueError(f"Inventory must be a dictionary, got {type(inventory).__name__}")
     if not isinstance(orders, list):
         raise ValueError(f"Orders must be a list, got {type(orders).__name__}")
-
-    seen_ids = set()  # Enclosing scope for handle_order below
+    if processed_ids is None:
+        processed_ids = set()  # Enclosing scope for handle_order below
+    elif not isinstance(processed_ids, set):
+        raise ValueError(f"processed_ids must be a set, got {type(processed_ids).__name__}")
     results = []
 
     def handle_order(order):
-        # Local: `result`. Enclosing: seen_ids, results, inventory, options.
+        # Local: `result`. Enclosing: processed_ids, results, inventory, options.
         # Global: process_order uses the constants. Built-in: none needed here.
-        result = process_order(order, inventory, seen_ids, **options)
+        result = process_order(order, inventory, processed_ids, **options)
         results.append(result)
 
     for order in orders:
@@ -342,7 +395,7 @@ def build_report(results, inventory, low_stock_threshold=LOW_STOCK_THRESHOLD):
         "paid_orders": len(paid),
         "pending_orders": len([r for r in results if r["status"] == "pending"]),
         "rejected_orders": len([r for r in results if r["status"] == "rejected"]),
-        "total_revenue": add_money(*[r["revenue"] for r in paid]),
+        "total_revenue": add_money(*[r["total"] for r in paid]),  # includes shipping
         "total_discount": add_money(*[r["discount"] for r in paid]),
         "total_shipping": add_money(*[r["shipping"] for r in paid]),
         "top_customers": top_customers,
@@ -417,7 +470,9 @@ def main():
     for problem in problems:
         print("WARNING:", problem)
 
-    results = process_all_orders(inventory, orders, include_shipping=True, apply_discount=True)
+    processed_ids = set()  # remembers paid order IDs for this run
+    results = process_all_orders(inventory, orders, processed_ids,
+                                 include_shipping=True, apply_discount=True)
     print_order_results(results)
     print()
     print_inventory(inventory)
