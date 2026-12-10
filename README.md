@@ -20,7 +20,7 @@ python ecommerce.py
 python test_ecommerce.py
 ```
 
-Each test prints `PASS` or `FAIL`, followed by a summary line such as `54/54 tests passed`.
+Each test prints `PASS` or `FAIL`, followed by a summary line such as `56/56 tests passed`.
 
 ## Business rules
 
@@ -43,7 +43,8 @@ status other than `paid` / `pending`. A malformed order never stops the rest of 
 
 **Shipping** - free when the subtotal is $500 or more, otherwise $20.
 
-**Payment** - only `paid` orders count as completed. `pending` orders produce no revenue and do not change stock.
+**Payment** - only `paid` orders count as completed. `pending` and rejected orders add nothing to revenue,
+discount or shipping totals and never change stock.
 
 **Inventory** - stock is reduced only when a paid order is processed successfully.
 
@@ -55,10 +56,13 @@ To keep this protection across several `process_all_orders` calls, pass the same
 Only these two names are accepted and the values must be real booleans; anything else raises `ValueError`.
 
 **Money** - calculated in whole cents with Decimal rounding (halves round up), so there is no floating-point error.
-Revenue is the subtotal minus the discount of paid orders; shipping is reported separately.
 
-**Report** - total, paid, pending and rejected orders; revenue, discount and shipping totals; top customer
-(by amount paid); top-selling product (by units in paid orders, ties are all listed); products with stock of 10 or less.
+**Revenue** - the merchandise amount of paid orders after discounts, **excluding shipping** (subtotal minus discount).
+Shipping charges are never part of revenue; they are reported separately as "Total Shipping".
+(Sample: revenue $1,490.00 + shipping $20.00 = $1,510.00 paid by customers.)
+
+**Report** - total, paid, pending and rejected orders; revenue (excluding shipping), discount and shipping totals;
+top customer (by total amount paid, shipping included); top-selling product (by units in paid orders, ties are all listed); products with stock of 10 or less.
 
 ## Expected sample console output
 

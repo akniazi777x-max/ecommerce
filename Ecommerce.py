@@ -13,12 +13,13 @@ LEGB scope rules (Local, Enclosing, Global, Built-in) used on purpose:
     - Built-in  : len(), sum(), round(), sorted(), max() ...
     - Global    : only READ-ONLY constants below (no mutable global state)
     - Enclosing : process_all_orders() -> the nested handle_order() reads and
-                  updates `seen_ids` / `results` that belong to its parent
+                  updates `processed_ids` / `results` that belong to its parent
     - Local     : every other variable lives inside its own function
 
-Revenue definition: revenue = subtotal - discount + shipping for PAID orders
-(the total the customer paid). The shipping part is also shown on its own
-as "shipping collected". Pending and rejected orders add nothing.
+Revenue definition: revenue = merchandise amount of PAID orders after discounts,
+EXCLUDING shipping (subtotal - discount). Shipping is never part of revenue; it
+is reported separately as "shipping collected". Only paid orders count towards
+revenue, discount and shipping: pending and rejected orders add nothing.
 
 Money: all calculations use whole cents (integers) with Decimal rounding
 (ROUND_HALF_UP), so there is no floating-point drift. Amounts are converted
@@ -249,13 +250,13 @@ def calculate_order_amounts(units, inventory, include_shipping=True, apply_disco
     rate = Decimal(str(get_discount_rate(subtotal)))  # str() keeps 0.15 exactly 0.15
     discount_cents = round_half_up(rate * subtotal_cents) if apply_discount else 0
     shipping_cents = to_cents(get_shipping_cost(subtotal)) if include_shipping else 0
-    revenue_cents = subtotal_cents - discount_cents
+    revenue_cents = subtotal_cents - discount_cents  # merchandise after discount, no shipping
     return {
         "subtotal": subtotal,
         "discount": to_dollars(discount_cents),
         "shipping": to_dollars(shipping_cents),
         "revenue": to_dollars(revenue_cents),
-        "total": to_dollars(revenue_cents + shipping_cents),
+        "total": to_dollars(revenue_cents + shipping_cents),  # what the customer pays (revenue + shipping)
     }
 
 
@@ -374,6 +375,7 @@ def build_report(results, inventory, low_stock_threshold=LOW_STOCK_THRESHOLD):
 
     # Set: unique customers who completed (paid) orders
     customers = {r["customer"] for r in paid}
+    # Top customer = highest amount actually paid (order total, shipping included)
     spend = {c: add_money(*[r["total"] for r in paid if r["customer"] == c]) for c in customers}
 
     units_sold = {}
@@ -395,7 +397,7 @@ def build_report(results, inventory, low_stock_threshold=LOW_STOCK_THRESHOLD):
         "paid_orders": len(paid),
         "pending_orders": len([r for r in results if r["status"] == "pending"]),
         "rejected_orders": len([r for r in results if r["status"] == "rejected"]),
-        "total_revenue": add_money(*[r["total"] for r in paid]),  # includes shipping
+        "total_revenue": add_money(*[r["revenue"] for r in paid]),  # excludes shipping
         "total_discount": add_money(*[r["discount"] for r in paid]),
         "total_shipping": add_money(*[r["shipping"] for r in paid]),
         "top_customers": top_customers,

@@ -1,5 +1,6 @@
 """Tests for ecommerce.py. Run with:  python test_ecommerce.py"""
 
+import ecommerce
 from ecommerce import (
     add_money, build_order, build_report, format_report, get_discount_rate,
     get_shipping_cost, get_starter_orders, get_starter_products,
@@ -36,7 +37,7 @@ def test_starter_data_full_run():
             results[1]["total"]) == (450, 22.5, 20, 447.5)
     assert stocks(inv) == {"P001": 9, "P002": 48, "P003": 18, "P004": 14}
     report = build_report(results, inv)
-    assert report["total_revenue"] == 1510.0       # 1062.50 + 427.50
+    assert report["total_revenue"] == 1490.0       # merchandise after discount: 1062.50 + 427.50 (no shipping)
     assert report["total_discount"] == 210.0
     assert report["total_shipping"] == 20.0
     assert report["top_customers"] == ["Ali"]
@@ -554,7 +555,7 @@ def test_money_report_totals_are_exact():
     inv = money_inventory(0.10)
     orders = [build_order(f"MT{i}", "Ali", [("M1", 1)], "paid") for i in range(10)]
     report = build_report(process_all_orders(inv, orders), inv)
-    assert report["total_revenue"] == 201.0         # float sum of ten 0.1 is 0.9999999999999999
+    assert report["total_revenue"] == 1.0         # ten x $0.10 merchandise, exact in cents (a float sum gives 0.9999999999999999)
     assert report["total_shipping"] == 200.0 and report["total_discount"] == 0
 
 
@@ -564,9 +565,33 @@ def test_money_add_money_is_exact():
     assert add_money(10.005) == 10.01             # half up, not banker's rounding
 
 
+def test_revenue_excludes_shipping_and_shipping_is_separate():
+    results, inv = run(get_starter_orders())
+    report = build_report(results, inv)
+    assert report["total_revenue"] == 1490.0       # merchandise after discount only
+    assert report["total_shipping"] == 20.0        # reported in its own field
+    paid_totals = add_money(*[r["total"] for r in results if r["status"] == "paid"])
+    assert paid_totals == 1510.0 == add_money(report["total_revenue"], report["total_shipping"])
+    text = format_report(report)
+    assert "Total Revenue: $1,490.00" in text and "Total Shipping: $20.00" in text
+    # switching shipping off removes the shipping figure but must not change revenue
+    results_free, inv_free = run(get_starter_orders(), include_shipping=False)
+    report_free = build_report(results_free, inv_free)
+    assert (report_free["total_revenue"], report_free["total_shipping"]) == (1490.0, 0.0)
+
+
+def test_pending_and_rejected_add_nothing_to_revenue_discount_or_shipping():
+    orders = [build_order("RX1", "Ali", [("P001", 1)], "pending"),     # $1200 would earn a discount
+              build_order("RX2", "Ali", [("P999", 1)], "paid")]        # rejected: unknown product
+    results, inv = run(orders)
+    report = build_report(results, inv)
+    assert [r["status"] for r in results] == ["pending", "rejected"]
+    assert (report["total_revenue"], report["total_discount"], report["total_shipping"]) == (0, 0, 0)
+    assert stocks(inv) == stocks(fresh_inventory())
+
+
 # ---- 7. named constants keep their values -------------------------------------------
 def test_named_constants_values_unchanged():
-    import ecommerce
     assert ecommerce.DISCOUNT_TIERS == ((1000, 0.15), (500, 0.10), (200, 0.05))
     assert (ecommerce.FREE_SHIPPING_MIN, ecommerce.SHIPPING_FEE) == (500, 20)
     assert ecommerce.LOW_STOCK_THRESHOLD == 10
