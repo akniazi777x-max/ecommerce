@@ -626,6 +626,128 @@ def test_rules_combined_quantities_and_ties_still_hold():
     assert build_report(results, inv)["top_products"] == ["Mouse", "Keyboard"]
 
 
+# =========================================================================
+# Regression tests: oversized orders and seen_ids validation
+# =========================================================================
+OVERSIZED_MESSAGE = "maximum supported amount"
+
+
+def test_max_order_amount_constant():
+    assert ecommerce.MAX_ORDER_AMOUNT == 1_000_000_000_000
+
+
+def test_oversized_orders_are_rejected_without_crash_or_stock_change():
+    cases = [
+        ("price 1e308, qty 1", 1e308, 5, 1),
+        ("price 1e308, qty 2 (used to raise OverflowError)", 1e308, 5, 2),
+        ("price near the float maximum", 1.7e308, 5, 1),
+        ("small price, huge stock and quantity", 25, 10 ** 310, 10 ** 309),
+        ("tiny price, enormous quantity", 0.01, 10 ** 400, 10 ** 400),
+    ]
+    for label, price, stock, quantity in cases:
+        inventory, problems = prepare_inventory(
+            {"H": {"name": "Huge", "price": price, "category": "Test", "stock": stock}})
+        assert problems == [], label
+        before = stocks(inventory)
+        processed = set()
+        results = process_all_orders(inventory, [build_order("BIG", "Ali", [("H", quantity)], "paid")], processed)
+        assert results[0]["status"] == "rejected", label
+        assert OVERSIZED_MESSAGE in results[0]["errors"][0], label
+        assert results[0]["total"] == 0 and results[0]["units"] == {}, label
+        assert stocks(inventory) == before, label          # no stock change
+        assert processed == set(), label                   # ID not remembered
+
+
+def test_oversized_order_does_not_stop_the_batch():
+    inv = money_inventory(25, 1e308)                       # M1 = $25, M2 = $1e308
+    processed = set()
+    orders = [build_order("A", "Ali", [("M1", 2)], "paid"),
+              build_order("B", "Ali", [("M2", 2)], "paid"),       # oversized, paid
+              build_order("C", "Ali", [("M1", 1)], "paid"),
+              build_order("D", "Ali", [("M2", 1)], "pending"),    # oversized, pending
+              build_order("E", "Ali", [("M1", 3)], "paid")]
+    results = process_all_orders(inv, orders, processed)
+    assert [r["status"] for r in results] == ["paid", "rejected", "paid", "rejected", "paid"]
+    assert inv["M1"]["stock"] == 100 - 2 - 1 - 3 and inv["M2"]["stock"] == 100
+    assert processed == {"A", "C", "E"}
+    report = build_report(results, inv)                    # the report must still work
+    assert (report["paid_orders"], report["rejected_orders"]) == (3, 2)
+    assert (report["total_revenue"], report["total_shipping"]) == (150.0, 60.0)
+
+
+def test_oversized_order_cannot_partially_change_inventory():
+    inv = money_inventory(25, 1e308)
+    before = stocks(inv)
+    # the valid M1 line must not be deducted when another line makes the order oversized
+    results, _ = run([build_order("PART", "Ali", [("M1", 5), ("M2", 2)], "paid")], inv)
+    assert results[0]["status"] == "rejected" and OVERSIZED_MESSAGE in results[0]["errors"][0]
+    assert stocks(inv) == before
+    # a valid order afterwards still works on the same inventory
+    results, _ = run([build_order("OK", "Ali", [("M1", 5)], "paid")], inv)
+    assert results[0]["status"] == "paid" and inv["M1"]["stock"] == 95
+
+
+def test_max_order_amount_boundary():
+    cap = 1_000_000_000_000
+    results, _ = run([build_order("AT", "Ali", [("M1", 1)], "paid")], money_inventory(cap))
+    r = results[0]                                         # exactly at the limit: accepted
+    assert r["status"] == "paid"
+    assert (r["subtotal"], r["discount"], r["shipping"], r["total"]) == (cap, 150_000_000_000, 0, 850_000_000_000)
+    results, _ = run([build_order("OVER", "Ali", [("M1", 1)], "paid")], money_inventory(1_000_000_000_000.01))
+    assert results[0]["status"] == "rejected" and OVERSIZED_MESSAGE in results[0]["errors"][0]
+    half = money_inventory(500_000_000_000)                # the limit reached through quantity
+    assert run([build_order("Q2", "Ali", [("M1", 2)], "paid")], half)[0][0]["status"] == "paid"
+    over = run([build_order("Q3", "Ali", [("M1", 3)], "paid")], half)
+    assert over[0][0]["status"] == "rejected" and half["M1"]["stock"] == 98
+
+
+def test_report_works_with_orders_at_the_limit():
+    inv = money_inventory(1_000_000_000_000)
+    orders = [build_order(f"CAP{i}", "Ali", [("M1", 1)], "paid") for i in range(3)]
+    report = build_report(process_all_orders(inv, orders), inv)
+    assert report["total_revenue"] == 2_550_000_000_000.0
+    assert (report["total_discount"], report["total_shipping"]) == (450_000_000_000.0, 0.0)
+
+
+def test_invalid_seen_ids_rejected_before_inventory_changes():
+    invalid_values = [[], (), {}, "", "S1", frozenset(), None, 5, 1.5, True, b"S1"]
+    for bad in invalid_values:
+        for status in ("paid", "pending"):
+            inv = fresh_inventory()
+            before, bad_before = stocks(inv), repr(bad)
+            order = build_order("S1", "Ali", [("P002", 2)], status)
+            try:
+                process_order(order, inv, bad)
+            except ValueError as error:
+                assert "seen_ids must be a set" in str(error), repr(bad)
+            else:
+                raise AssertionError(f"expected ValueError for seen_ids={bad!r} ({status})")
+            assert stocks(inv) == before, (bad, status)    # inventory untouched
+            assert repr(bad) == bad_before                 # the bad object was not modified
+
+
+def test_invalid_seen_ids_is_checked_before_anything_else():
+    inv = fresh_inventory()
+    before = stocks(inv)
+    for order in (None, 42, {}, build_order("S2", "Ali", [("P002", 1)], "paid")):
+        try:
+            process_order(order, inv, [], include_shipping="nope")   # bad options too
+        except ValueError as error:
+            assert "seen_ids" in str(error)                # seen_ids is reported first
+        else:
+            raise AssertionError("expected ValueError")
+    assert stocks(inv) == before
+
+
+def test_a_real_set_still_works_in_process_order():
+    inv = fresh_inventory()
+    seen = set()
+    result = process_order(build_order("S3", "Ali", [("P002", 2)], "paid"), inv, seen)
+    assert result["status"] == "paid" and seen == {"S3"} and inv["P002"]["stock"] == 48
+    again = process_order(build_order("S3", "Ali", [("P002", 2)], "paid"), inv, seen)
+    assert again["status"] == "rejected" and inv["P002"]["stock"] == 48
+
+
 # ------------------------------------------------------------------- runner
 def run_all_tests():
     tests = [(name, func) for name, func in sorted(globals().items())

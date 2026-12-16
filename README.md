@@ -32,6 +32,9 @@ status other than `paid` / `pending`. A malformed order never stops the rest of 
 **Catalog** - a product needs a finite price of zero or more and a whole-number stock of zero or more
 (booleans, NaN, infinity, negative numbers and other types are rejected).
 
+**Maximum order amount** - an order whose subtotal (price x quantity, before discount) is above $1,000,000,000,000
+is rejected like any other invalid order: stock is not changed and the remaining orders are still processed.
+
 **Discount** (on the subtotal)
 
 | Subtotal | Discount |

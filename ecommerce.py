@@ -43,6 +43,10 @@ SHIPPING_FEE = 20
 # Products with stock at or below this number are reported as low stock
 LOW_STOCK_THRESHOLD = 10
 CENTS_PER_DOLLAR = 100
+# Largest order subtotal (in dollars) that will be accepted. Bigger orders are
+# rejected so no amount can overflow a float. At this limit the value is 1e14
+# cents, below 2**53, so cents still convert to dollars exactly.
+MAX_ORDER_AMOUNT = 1_000_000_000_000
 VALID_PAYMENT_STATUSES = {"paid", "pending"}
 DEFAULT_OPTIONS = {"include_shipping": True, "apply_discount": True}
 
@@ -170,6 +174,10 @@ def validate_items(items, inventory):
         available = inventory[product_id]["stock"]
         if quantity > available:
             errors.append(f"Insufficient stock for {product_id}: requested {quantity}, available {available}")
+
+    # Integer cents cannot overflow, so this check is safe for any finite price.
+    if calculate_subtotal_cents(units, inventory) > to_cents(MAX_ORDER_AMOUNT):
+        errors.append(f"Order amount exceeds the maximum supported amount of ${MAX_ORDER_AMOUNT:,.2f}")
     return errors, units
 
 
@@ -306,6 +314,8 @@ def process_order(order, inventory, seen_ids, **options):
     - paid    : valid and paid       -> stock reduced, amounts calculated, ID remembered
     seen_ids holds the IDs of orders that were successfully processed (paid).
     """
+    if not isinstance(seen_ids, set):  # checked first, before anything can change stock
+        raise ValueError(f"seen_ids must be a set, got {type(seen_ids).__name__}")
     settings = read_options(options)
     errors, units, status = validate_order(order, inventory, seen_ids)
     order_id, customer = describe_order(order)
