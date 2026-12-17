@@ -20,7 +20,7 @@ python ecommerce.py
 python test_ecommerce.py
 ```
 
-Each test prints `PASS` or `FAIL`, followed by a summary line such as `56/56 tests passed`.
+Each test prints `PASS` or `FAIL`, followed by a summary line such as `65/65 tests passed`.
 
 ## Business rules
 
