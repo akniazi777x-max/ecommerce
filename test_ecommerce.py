@@ -1,5 +1,12 @@
 """Tests for ecommerce.py. Run with:  python test_ecommerce.py"""
 
+import ast
+import inspect
+import json
+import os
+import tempfile
+import typing
+
 import ecommerce
 from ecommerce import (
     add_money, build_order, build_report, format_report, get_discount_rate,
@@ -746,6 +753,1098 @@ def test_a_real_set_still_works_in_process_order():
     assert result["status"] == "paid" and seen == {"S3"} and inv["P002"]["stock"] == 48
     again = process_order(build_order("S3", "Ali", [("P002", 2)], "paid"), inv, seen)
     assert again["status"] == "rejected" and inv["P002"]["stock"] == 48
+
+
+# =========================================================================
+# Stock reservation for pending orders
+# (reserve on pending, deduct on payment, release on cancel / expiry)
+# =========================================================================
+confirm_payment = ecommerce.confirm_payment
+cancel_pending_order = ecommerce.cancel_pending_order
+expire_pending_order = ecommerce.expire_pending_order
+
+
+def reservation_setup(stock=10):
+    """Inventory with one product M1 ($10, given stock), the processed-ID set and the reservations dict."""
+    return money_inventory(10, stock=stock), set(), {}
+
+
+def m1_order(order_id, quantity, status, customer="Ali"):
+    return build_order(order_id, customer, [("M1", quantity)], status)
+
+
+def submit(order, inv, done, res, **options):
+    return process_order(order, inv, done, res, **options)
+
+
+def test_pending_order_reserves_stock_without_deducting_it():
+    inv, done, res = reservation_setup()
+    result = submit(m1_order("A", 6, "pending"), inv, done, res)
+    assert result["status"] == "pending" and result["total"] == 0
+    assert inv["M1"]["stock"] == 10                         # real stock untouched
+    assert res == {"A": {"customer": "Ali", "units": {"M1": 6},
+                         "items": [{"product_id": "M1", "quantity": 6}]}}
+    assert done == set()                                    # pending is not "processed"
+
+
+def test_pending_orders_cannot_reserve_more_than_available():
+    inv, done, res = reservation_setup()
+    assert submit(m1_order("A", 6, "pending"), inv, done, res)["status"] == "pending"
+    second = submit(m1_order("B", 6, "pending"), inv, done, res)
+    assert second["status"] == "rejected"
+    assert "Insufficient stock" in second["errors"][0] and "6 reserved by pending orders" in second["errors"][0]
+    assert set(res) == {"A"}
+    assert submit(m1_order("C", 4, "pending"), inv, done, res)["status"] == "pending"   # exactly the rest
+    assert submit(m1_order("D", 1, "pending"), inv, done, res)["status"] == "rejected"  # nothing left
+    assert set(res) == {"A", "C"} and inv["M1"]["stock"] == 10
+
+
+def test_paid_order_cannot_use_reserved_stock():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    assert submit(m1_order("B", 5, "paid"), inv, done, res)["status"] == "rejected"   # only 4 are free
+    assert submit(m1_order("B", 4, "paid"), inv, done, res)["status"] == "paid"
+    assert inv["M1"]["stock"] == 6
+    assert submit(m1_order("C", 1, "paid"), inv, done, res)["status"] == "rejected"   # the last 6 are reserved
+    assert inv["M1"]["stock"] == 6 and set(res) == {"A"}
+
+
+def test_teachers_overselling_scenario_is_prevented():
+    inv, done, res = reservation_setup()                   # 10 in stock
+    assert submit(m1_order("A", 6, "pending"), inv, done, res)["status"] == "pending"
+    assert submit(m1_order("B", 6, "pending"), inv, done, res)["status"] == "rejected"
+    assert confirm_payment("A", inv, done, res)["status"] == "paid"
+    assert confirm_payment("B", inv, done, res)["status"] == "rejected"      # B never reserved anything
+    assert submit(m1_order("B", 6, "paid"), inv, done, res)["status"] == "rejected"
+    assert inv["M1"]["stock"] == 4                          # never negative
+    assert done == {"A"}
+
+
+def test_confirm_payment_deducts_reserved_stock_exactly_once():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    result = confirm_payment("A", inv, done, res)
+    assert result["status"] == "paid" and result["errors"] == []
+    assert (result["subtotal"], result["discount"], result["shipping"], result["total"]) == (60, 0, 20, 80)
+    assert result["units"] == {"M1": 6} and result["items"] == [{"product_id": "M1", "quantity": 6}]
+    assert inv["M1"]["stock"] == 4 and res == {} and done == {"A"}
+    again = confirm_payment("A", inv, done, res)            # the same payment twice
+    assert again["status"] == "rejected" and "Duplicate" in again["errors"][0]
+    assert inv["M1"]["stock"] == 4 and done == {"A"}
+
+
+def test_confirm_payment_respects_options():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    result = confirm_payment("A", inv, done, res, include_shipping=False, apply_discount=False)
+    assert (result["shipping"], result["discount"], result["total"]) == (0, 0, 60)
+
+
+def test_confirm_payment_with_invalid_options_changes_nothing():
+    for bad in ({"include_shipping": "False"}, {"apply_discount": 1}, {"colour": True}):
+        inv, done, res = reservation_setup()
+        submit(m1_order("A", 6, "pending"), inv, done, res)
+        try:
+            confirm_payment("A", inv, done, res, **bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad}")
+        assert inv["M1"]["stock"] == 10 and set(res) == {"A"} and done == set()
+
+
+def test_paying_by_resubmitting_the_same_id_uses_up_the_reservation():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    assert submit(m1_order("A", 6, "paid"), inv, done, res)["status"] == "paid"
+    assert inv["M1"]["stock"] == 4 and res == {}            # reservation consumed, not counted twice
+    assert submit(m1_order("B", 4, "paid"), inv, done, res)["status"] == "paid"
+    assert inv["M1"]["stock"] == 0
+    assert submit(m1_order("A", 6, "paid"), inv, done, res)["status"] == "rejected"   # duplicate paid ID
+
+
+def test_an_order_is_not_blocked_by_its_own_reservation():
+    inv, done, res = reservation_setup()
+    assert submit(m1_order("A", 10, "pending"), inv, done, res)["status"] == "pending"   # reserves everything
+    assert submit(m1_order("A", 10, "paid"), inv, done, res)["status"] == "paid"
+    assert inv["M1"]["stock"] == 0 and res == {}
+
+
+def test_cancel_releases_the_reservation():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    assert submit(m1_order("B", 6, "pending"), inv, done, res)["status"] == "rejected"
+    cancelled = cancel_pending_order("A", res)
+    assert cancelled["status"] == "cancelled" and cancelled["units"] == {"M1": 6}
+    assert cancelled["customer"] == "Ali" and cancelled["errors"] == []
+    assert res == {} and inv["M1"]["stock"] == 10
+    assert submit(m1_order("B", 6, "pending"), inv, done, res)["status"] == "pending"   # stock is free again
+    again = cancel_pending_order("A", res)                   # cancelling twice
+    assert again["status"] == "unchanged" and "No active reservation" in again["errors"][0]
+    assert set(res) == {"B"} and inv["M1"]["stock"] == 10    # B's reservation was not touched
+
+
+def test_expire_releases_the_reservation_and_payment_is_then_refused():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    expired = expire_pending_order("A", res)
+    assert expired["status"] == "expired" and expired["units"] == {"M1": 6}
+    assert res == {} and inv["M1"]["stock"] == 10
+    late = confirm_payment("A", inv, done, res)              # payment arrives after expiry
+    assert late["status"] == "rejected" and "No active reservation" in late["errors"][0]
+    assert inv["M1"]["stock"] == 10 and done == set()
+    assert expire_pending_order("A", res)["status"] == "unchanged"                  # expiring twice
+    assert submit(m1_order("A", 2, "pending"), inv, done, res)["status"] == "pending"   # the ID may be ordered again
+
+
+def test_cancel_and_expire_after_payment_change_nothing():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    confirm_payment("A", inv, done, res)
+    for release in (cancel_pending_order, expire_pending_order):
+        result = release("A", res)
+        assert result["status"] == "unchanged" and result["errors"]
+    assert inv["M1"]["stock"] == 4 and done == {"A"} and res == {}
+
+
+def test_cancel_and_expire_release_only_their_own_reservation():
+    inv, done, res = reservation_setup()
+    for order_id in ("A", "B", "C"):
+        submit(m1_order(order_id, 3, "pending"), inv, done, res)
+    assert cancel_pending_order("B", res)["status"] == "cancelled" and set(res) == {"A", "C"}
+    assert expire_pending_order("A", res)["status"] == "expired" and set(res) == {"C"}
+    assert confirm_payment("C", inv, done, res)["status"] == "paid"
+    assert inv["M1"]["stock"] == 7 and res == {} and done == {"C"}
+
+
+def test_cancel_and_expire_never_change_the_inventory():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 3, "pending"), inv, done, res)
+    submit(m1_order("B", 3, "pending"), inv, done, res)
+    snapshot = repr(inv)
+    cancel_pending_order("A", res)
+    expire_pending_order("B", res)
+    cancel_pending_order("A", res)                           # repeated / unknown ids as well
+    expire_pending_order("NOPE", res)
+    assert repr(inv) == snapshot
+
+
+def test_confirm_payment_fails_safely_if_the_stock_is_no_longer_there():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    inv["M1"]["stock"] = 3                                   # stock lost outside the order flow
+    result = confirm_payment("A", inv, done, res)
+    assert result["status"] == "rejected" and "Insufficient stock" in result["errors"][0]
+    assert inv["M1"]["stock"] == 3 and set(res) == {"A"} and done == set()   # nothing changed
+    assert cancel_pending_order("A", res)["status"] == "cancelled"           # still cancellable
+
+
+def test_confirm_payment_still_respects_other_pending_reservations():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 4, "pending"), inv, done, res)
+    submit(m1_order("B", 4, "pending"), inv, done, res)
+    inv["M1"]["stock"] = 7                                   # only 3 are free for A after B's 4
+    assert confirm_payment("A", inv, done, res)["status"] == "rejected"
+    assert inv["M1"]["stock"] == 7 and set(res) == {"A", "B"}
+
+
+def test_lifecycle_functions_handle_invalid_order_ids_safely():
+    for bad in (None, "", "   ", 5, 1.5, True, ["A"], {"a": 1}, ("A",), "UNKNOWN-ID"):
+        inv, done, res = reservation_setup()
+        submit(m1_order("A", 3, "pending"), inv, done, res)
+        snapshot = (repr(inv), repr(res), repr(done))
+        confirmed = confirm_payment(bad, inv, done, res)
+        assert confirmed["status"] == "rejected" and confirmed["errors"], repr(bad)
+        for release in (cancel_pending_order, expire_pending_order):
+            released = release(bad, res)
+            assert released["status"] == "unchanged" and released["errors"], repr(bad)
+        assert (repr(inv), repr(res), repr(done)) == snapshot, repr(bad)
+
+
+def test_lifecycle_functions_validate_their_arguments():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 3, "pending"), inv, done, res)
+    for bad in ([], None, "x", 5, set(), ()):
+        for call in (lambda: confirm_payment("A", inv, done, bad),
+                     lambda: cancel_pending_order("A", bad),
+                     lambda: expire_pending_order("A", bad)):
+            try:
+                call()
+            except ValueError:
+                continue
+            raise AssertionError(f"expected ValueError for reservations={bad!r}")
+    for bad in ([], None, {}, "x", frozenset()):
+        try:
+            confirm_payment("A", inv, bad, res)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for seen_ids={bad!r}")
+    for bad in (None, [], "x"):
+        try:
+            confirm_payment("A", bad, done, res)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for inventory={bad!r}")
+    assert inv["M1"]["stock"] == 10 and set(res) == {"A"} and done == set()
+
+
+def test_invalid_reservations_argument_is_rejected_before_stock_changes():
+    for bad in ([], "x", 5, set(), ()):
+        inv, done, _ = reservation_setup()
+        for status in ("paid", "pending"):
+            try:
+                process_order(m1_order("A", 2, status), inv, done, bad)
+            except ValueError as error:
+                assert "reservations must be a dictionary" in str(error)
+            else:
+                raise AssertionError(f"expected ValueError for reservations={bad!r}")
+        try:
+            process_all_orders(inv, [m1_order("A", 2, "paid")], done, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"process_all_orders accepted reservations={bad!r}")
+        assert inv["M1"]["stock"] == 10 and done == set()
+
+
+def test_second_pending_order_with_the_same_id_is_rejected():
+    inv, done, res = reservation_setup()
+    assert submit(m1_order("A", 2, "pending"), inv, done, res)["status"] == "pending"
+    again = submit(m1_order("A", 5, "pending"), inv, done, res)
+    assert again["status"] == "rejected" and "already has stock reserved" in again["errors"][0]
+    assert res["A"]["units"] == {"M1": 2}                    # still the first reservation, not replaced
+    assert submit(m1_order("B", 8, "pending"), inv, done, res)["status"] == "pending"
+    assert submit(m1_order("C", 1, "pending"), inv, done, res)["status"] == "rejected"
+
+
+def test_reservations_are_shared_across_calls_when_the_same_dict_is_passed():
+    inv, done, res = reservation_setup()
+    first = process_all_orders(inv, [m1_order("A", 6, "pending")], done, res)
+    second = process_all_orders(inv, [m1_order("B", 6, "pending")], done, res)
+    assert [first[0]["status"], second[0]["status"]] == ["pending", "rejected"]
+    # without a shared dictionary every call starts with no reservations (the old behaviour)
+    third = process_all_orders(inv, [m1_order("B", 6, "pending")], done)
+    assert third[0]["status"] == "pending" and set(res) == {"A"}
+
+
+def test_reservation_is_independent_of_later_changes_to_the_input_order():
+    inv, done, res = reservation_setup()
+    order = m1_order("A", 6, "pending")
+    submit(order, inv, done, res)
+    order["items"][0]["quantity"] = 1                        # change the caller's order afterwards
+    order["items"].append({"product_id": "M1", "quantity": 99})
+    order["payment_status"] = "paid"
+    result = confirm_payment("A", inv, done, res)
+    assert result["status"] == "paid" and inv["M1"]["stock"] == 4
+    assert result["items"] == [{"product_id": "M1", "quantity": 6}]
+
+
+def test_rejected_and_malformed_orders_reserve_nothing():
+    inv = money_inventory(10, 1e308, stock=10)
+    done, res = set(), {}
+    orders = [None, 42, "ORD", {}, m1_order("B1", 2, "refunded"), m1_order("B2", 0, "pending"),
+              m1_order("B3", 11, "pending"), build_order("B4", "Ali", [], "pending"),
+              build_order("B5", "Ali", [("M2", 1)], "pending"),      # oversized
+              build_order("B6", "Ali", [("NOPE", 1)], "pending"),
+              build_order("B7", "", [("M1", 1)], "pending"),
+              m1_order("OK", 2, "pending")]
+    results = process_all_orders(inv, orders, done, res)
+    assert [r["status"] for r in results] == ["rejected"] * 11 + ["pending"]
+    assert set(res) == {"OK"} and res["OK"]["units"] == {"M1": 2}
+    assert inv["M1"]["stock"] == 10 and inv["M2"]["stock"] == 10
+
+
+def test_full_reservation_lifecycle_in_one_scenario():
+    inv, done, res = reservation_setup()                     # stock 10
+    batch = [m1_order("A", 4, "pending"), m1_order("B", 4, "pending"),
+             m1_order("C", 3, "paid"),                       # only 2 are free -> rejected
+             m1_order("C2", 2, "paid"),                      # exactly the 2 free ones
+             m1_order("D", 1, "pending")]                    # nothing free any more -> rejected
+    results = process_all_orders(inv, batch, done, res)
+    assert [r["status"] for r in results] == ["pending", "pending", "rejected", "paid", "rejected"]
+    assert inv["M1"]["stock"] == 8 and set(res) == {"A", "B"}
+    assert confirm_payment("A", inv, done, res)["status"] == "paid" and inv["M1"]["stock"] == 4
+    assert cancel_pending_order("B", res)["status"] == "cancelled" and res == {}
+    assert submit(m1_order("E", 4, "paid"), inv, done, res)["status"] == "paid"
+    assert inv["M1"]["stock"] == 0 and done == {"A", "C2", "E"}
+
+
+def test_starter_data_pending_order_reserves_five_mice():
+    inv = fresh_inventory()
+    done, res = set(), {}
+    results = process_all_orders(inv, get_starter_orders(), done, res)
+    assert [r["status"] for r in results] == ["paid", "paid", "pending"]
+    assert stocks(inv) == {"P001": 9, "P002": 48, "P003": 18, "P004": 14}     # unchanged by the reservation
+    assert set(res) == {"ORD003"} and res["ORD003"]["units"] == {"P002": 5}
+    paid = confirm_payment("ORD003", inv, done, res)         # 5 x $25 = $125, no discount, $20 shipping
+    assert (paid["status"], paid["subtotal"], paid["revenue"], paid["shipping"], paid["total"]) == ("paid", 125, 125, 20, 145)
+    assert inv["P002"]["stock"] == 43 and res == {} and done == {"ORD001", "ORD002", "ORD003"}
+
+
+# ---- paying a reserved order: it must match the original reservation -------------
+def two_product_setup():
+    """Products M1 ($10) and M2 ($20), stock 10 each, plus an empty processed-ID set and reservations dict."""
+    return money_inventory(10, 20, stock=10), set(), {}
+
+
+def assert_nothing_changed(inv, done, res, snapshot):
+    assert (repr(inv), repr(res), repr(done)) == snapshot
+
+
+def test_paid_resubmission_with_a_different_customer_is_rejected():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending", customer="Ali"), inv, done, res)
+    snapshot = (repr(inv), repr(res), repr(done))
+    for other in ("Bob", "ali", "Ali ", "ALI"):               # any difference, even case or spacing
+        result = submit(m1_order("A", 6, "paid", customer=other), inv, done, res)
+        assert result["status"] == "rejected", other
+        assert "does not match its pending reservation" in result["errors"][0] and "customer" in result["errors"][0]
+        assert_nothing_changed(inv, done, res, snapshot)
+    # the original order can still be paid, once
+    ok = submit(m1_order("A", 6, "paid", customer="Ali"), inv, done, res)
+    assert ok["status"] == "paid" and inv["M1"]["stock"] == 4 and res == {} and done == {"A"}
+
+
+def test_paid_resubmission_with_a_different_quantity_is_rejected():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    snapshot = (repr(inv), repr(res), repr(done))
+    for quantity in (5, 7, 1, 10):                             # smaller and larger (7 and 10 would fit in stock)
+        result = submit(m1_order("A", quantity, "paid"), inv, done, res)
+        assert result["status"] == "rejected", quantity
+        assert "does not match its pending reservation" in result["errors"][0], quantity
+        assert_nothing_changed(inv, done, res, snapshot)
+    ok = submit(m1_order("A", 6, "paid"), inv, done, res)
+    assert ok["status"] == "paid" and inv["M1"]["stock"] == 4 and res == {} and done == {"A"}
+
+
+def test_the_example_from_the_review_ali_6_units_then_bob_5_units():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending", customer="Ali"), inv, done, res)
+    snapshot = (repr(inv), repr(res), repr(done))
+    result = submit(m1_order("A", 5, "paid", customer="Bob"), inv, done, res)
+    assert result["status"] == "rejected" and len(result["errors"]) == 2     # customer AND quantity
+    assert_nothing_changed(inv, done, res, snapshot)
+    assert res["A"]["customer"] == "Ali" and res["A"]["units"] == {"M1": 6}
+    assert submit(m1_order("A", 6, "paid", customer="Ali"), inv, done, res)["status"] == "paid"
+
+
+def test_paid_resubmission_with_different_product_ids_is_rejected():
+    for label, items in (("other product", [("M2", 6)]),
+                         ("extra product", [("M1", 6), ("M2", 1)]),
+                         ("swapped product", [("M2", 6), ("M1", 0)])):
+        inv, done, res = two_product_setup()
+        submit(m1_order("A", 6, "pending"), inv, done, res)
+        snapshot = (repr(inv), repr(res), repr(done))
+        result = submit(build_order("A", "Ali", items, "paid"), inv, done, res)
+        assert result["status"] == "rejected", label
+        assert result["errors"], label
+        assert_nothing_changed(inv, done, res, snapshot)
+        ok = submit(m1_order("A", 6, "paid"), inv, done, res)
+        assert ok["status"] == "paid" and inv["M1"]["stock"] == 4 and inv["M2"]["stock"] == 10, label
+
+
+def test_paid_resubmission_missing_a_reserved_product_is_rejected():
+    inv, done, res = two_product_setup()
+    pending = build_order("A", "Ali", [("M1", 2), ("M2", 3)], "pending")
+    submit(pending, inv, done, res)
+    snapshot = (repr(inv), repr(res), repr(done))
+    for items in ([("M1", 2)], [("M2", 3)], [("M1", 2), ("M2", 2)], [("M1", 3), ("M2", 3)]):
+        result = submit(build_order("A", "Ali", items, "paid"), inv, done, res)
+        assert result["status"] == "rejected", items
+        assert_nothing_changed(inv, done, res, snapshot)
+    ok = submit(build_order("A", "Ali", [("M1", 2), ("M2", 3)], "paid"), inv, done, res)
+    assert ok["status"] == "paid" and (inv["M1"]["stock"], inv["M2"]["stock"]) == (8, 7) and res == {}
+
+
+def test_matching_resubmission_may_list_the_items_differently():
+    inv, done, res = two_product_setup()
+    submit(build_order("A", "Ali", [("M1", 2), ("M2", 3)], "pending"), inv, done, res)
+    # same products and total quantities, other line order and split lines
+    reordered = build_order("A", "Ali", [("M2", 1), ("M1", 2), ("M2", 2)], "paid")
+    assert submit(reordered, inv, done, res)["status"] == "paid"
+    assert (inv["M1"]["stock"], inv["M2"]["stock"]) == (8, 7) and res == {} and done == {"A"}
+
+
+def test_mismatched_payment_in_a_batch_does_not_stop_later_orders():
+    inv, done, res = reservation_setup()
+    batch = [m1_order("A", 6, "pending", customer="Ali"),
+             m1_order("A", 5, "paid", customer="Bob"),            # mismatch -> rejected
+             m1_order("B", 4, "paid", customer="Cy"),             # unrelated, fits in the free stock
+             m1_order("A", 6, "paid", customer="Ali")]            # the real payment
+    results = process_all_orders(inv, batch, done, res)
+    assert [r["status"] for r in results] == ["pending", "rejected", "paid", "paid"]
+    assert inv["M1"]["stock"] == 0 and res == {} and done == {"A", "B"}
+
+
+def test_mismatched_payment_leaves_the_reservation_cancellable_and_blocking_stock():
+    inv, done, res = reservation_setup()
+    submit(m1_order("A", 6, "pending"), inv, done, res)
+    submit(m1_order("A", 5, "paid", customer="Bob"), inv, done, res)
+    assert submit(m1_order("B", 5, "paid"), inv, done, res)["status"] == "rejected"   # A's 6 are still reserved
+    assert cancel_pending_order("A", res)["status"] == "cancelled"
+    assert submit(m1_order("B", 5, "paid"), inv, done, res)["status"] == "paid"
+
+
+def test_new_orders_and_confirm_payment_are_not_affected_by_the_match_check():
+    inv, done, res = reservation_setup()
+    # an ID without a reservation can be paid with any customer / quantity
+    assert submit(m1_order("X", 3, "paid", customer="Zoe"), inv, done, res)["status"] == "paid"
+    # a pending order is compared with nothing (a second pending with the same ID is still refused)
+    assert submit(m1_order("A", 2, "pending"), inv, done, res)["status"] == "pending"
+    assert submit(m1_order("A", 9, "pending", customer="Bob"), inv, done, res)["status"] == "rejected"
+    # confirm_payment always uses the reservation itself
+    paid = confirm_payment("A", inv, done, res)
+    assert paid["status"] == "paid" and paid["customer"] == "Ali" and paid["units"] == {"M1": 2}
+
+
+# =========================================================================
+# JSON persistent storage for processed (paid) order IDs
+# Every test below works in its own temporary folder, so no test shares a file
+# with another test or with the real project.
+# =========================================================================
+STORE_NAME = "processed_ids.json"
+load_processed_ids = ecommerce.load_processed_ids
+save_processed_ids = ecommerce.save_processed_ids
+
+
+def store_content(path):
+    with open(path, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def file_text(path):
+    with open(path, "rb") as file:
+        return file.read()
+
+
+def write_store_text(path, text):
+    with open(path, "w", encoding="utf-8") as file:
+        file.write(text)
+
+
+def new_session(stock=100):
+    """A brand-new program run: fresh inventory, empty processed-ID set, no reservations."""
+    return money_inventory(10, stock=stock), set(), {}
+
+
+def test_json_paid_order_id_is_written_to_json():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = new_session()
+        results = process_all_orders(inv, [m1_order("A", 2, "paid")], done, res, storage_path=path)
+        assert results[0]["status"] == "paid"
+        assert store_content(path) == {"processed_order_ids": ["A"]}
+        assert os.listdir(folder) == [STORE_NAME]            # no temporary files left behind
+        assert done == {"A"} and inv["M1"]["stock"] == 98
+
+
+def test_json_ids_are_saved_sorted_and_without_duplicates():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = new_session()
+        orders = [m1_order("B", 1, "paid"), m1_order("A", 1, "paid"), m1_order("B", 1, "paid")]
+        results = process_all_orders(inv, orders, done, res, storage_path=path)
+        assert [r["status"] for r in results] == ["paid", "paid", "rejected"]
+        assert store_content(path) == {"processed_order_ids": ["A", "B"]}
+
+
+def test_json_a_new_session_loads_the_saved_ids():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv1, done1, res1 = new_session()
+        process_all_orders(inv1, [m1_order("A", 2, "paid"), m1_order("B", 3, "paid")], done1, res1, storage_path=path)
+        inv2, done2, res2 = new_session()                    # the program is started again
+        assert done2 == set()
+        process_all_orders(inv2, [], done2, res2, storage_path=path)
+        assert done2 == {"A", "B"}                           # loaded even though no order was processed
+        assert load_processed_ids(path) == {"A", "B"}
+
+
+def test_json_a_previously_processed_id_is_rejected_after_reloading():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv1, done1, res1 = new_session()
+        process_all_orders(inv1, [m1_order("A", 2, "paid")], done1, res1, storage_path=path)
+        inv2, done2, res2 = new_session()                    # new session, new empty set
+        results = process_all_orders(inv2, [m1_order("A", 2, "paid"), m1_order("C", 1, "paid")],
+                                     done2, res2, storage_path=path)
+        assert [r["status"] for r in results] == ["rejected", "paid"]
+        assert "Duplicate order ID A" in results[0]["errors"][0]
+        assert inv2["M1"]["stock"] == 99                     # the duplicate did not touch stock
+        assert store_content(path) == {"processed_order_ids": ["A", "C"]}
+
+
+def test_json_reloaded_ids_are_rejected_by_process_order_and_confirm_payment_too():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv1, done1, res1 = new_session()
+        process_order(m1_order("A", 2, "paid"), inv1, done1, res1, storage_path=path)
+        inv2, done2, res2 = new_session()
+        for status in ("paid", "pending"):                   # an ID paid earlier cannot come back as anything
+            result = process_order(m1_order("A", 2, status), inv2, done2, res2, storage_path=path)
+            assert result["status"] == "rejected" and "Duplicate" in result["errors"][0]
+        assert done2 == {"A"} and res2 == {} and inv2["M1"]["stock"] == 100
+        late = confirm_payment("A", inv2, done2, res2, storage_path=path)
+        assert late["status"] == "rejected" and "Duplicate" in late["errors"][0]
+        assert inv2["M1"]["stock"] == 100
+
+
+def test_json_pending_orders_are_not_persisted():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = new_session()
+        result = process_order(m1_order("A", 2, "pending"), inv, done, res, storage_path=path)
+        assert result["status"] == "pending" and set(res) == {"A"}
+        assert os.listdir(folder) == []                      # nothing was written at all
+        write_store_text(path, '{"processed_order_ids": ["X"]}')
+        before = file_text(path)
+        process_order(m1_order("B", 2, "pending"), inv, done, res, storage_path=path)
+        assert file_text(path) == before and done == {"X"}   # file untouched, pending ID not "processed"
+
+
+def test_json_rejected_and_malformed_orders_are_not_persisted():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = money_inventory(10, 1e308, stock=100), set(), {}
+        bad_orders = [None, 42, "ORD", {}, m1_order("B1", 2, "refunded"), m1_order("B2", 0, "paid"),
+                      m1_order("B3", 101, "paid"), build_order("B4", "Ali", [], "paid"),
+                      build_order("B5", "Ali", [("M2", 1)], "paid"),          # oversized
+                      build_order("B6", "Ali", [("NOPE", 1)], "paid"),
+                      build_order("B7", "", [("M1", 1)], "paid")]
+        results = process_all_orders(inv, bad_orders, done, res, storage_path=path)
+        assert [r["status"] for r in results] == ["rejected"] * len(bad_orders)
+        assert os.listdir(folder) == [] and done == set()
+        ok = process_all_orders(inv, [m1_order("OK", 1, "paid")] + bad_orders[:3], done, res, storage_path=path)
+        assert [r["status"] for r in ok] == ["paid", "rejected", "rejected", "rejected"]
+        assert store_content(path) == {"processed_order_ids": ["OK"]}
+
+
+def test_json_confirmed_payments_are_persisted():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = new_session()
+        process_order(m1_order("A", 6, "pending"), inv, done, res, storage_path=path)
+        assert os.listdir(folder) == []                      # still pending: nothing saved
+        paid = confirm_payment("A", inv, done, res, storage_path=path)
+        assert paid["status"] == "paid" and inv["M1"]["stock"] == 94 and res == {}
+        assert store_content(path) == {"processed_order_ids": ["A"]}
+        inv2, done2, res2 = new_session()                    # next session
+        assert confirm_payment("A", inv2, done2, res2, storage_path=path)["status"] == "rejected"
+        assert process_order(m1_order("A", 6, "paid"), inv2, done2, res2, storage_path=path)["status"] == "rejected"
+        assert inv2["M1"]["stock"] == 100
+
+
+def test_json_paying_a_reserved_order_by_resubmitting_it_is_persisted():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = new_session()
+        process_order(m1_order("A", 6, "pending"), inv, done, res, storage_path=path)
+        result = process_order(m1_order("A", 6, "paid"), inv, done, res, storage_path=path)
+        assert result["status"] == "paid" and res == {} and inv["M1"]["stock"] == 94
+        assert store_content(path) == {"processed_order_ids": ["A"]}
+
+
+def test_json_failed_payment_confirmation_does_not_persist_the_id():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = new_session()
+        # 1. nothing was reserved for this ID
+        assert confirm_payment("NOPE", inv, done, res, storage_path=path)["status"] == "rejected"
+        # 2. the reserved stock disappeared before the payment arrived
+        process_order(m1_order("A", 6, "pending"), inv, done, res, storage_path=path)
+        inv["M1"]["stock"] = 3
+        assert confirm_payment("A", inv, done, res, storage_path=path)["status"] == "rejected"
+        # 3. a "paid" resubmission that does not match the reservation
+        bad = process_order(m1_order("A", 6, "paid", customer="Bob"), inv, done, res, storage_path=path)
+        assert bad["status"] == "rejected"
+        # 4. invalid options
+        try:
+            confirm_payment("A", inv, done, res, storage_path=path, include_shipping="no")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected ValueError")
+        assert os.listdir(folder) == [] and done == set()    # nothing was ever written
+        assert inv["M1"]["stock"] == 3 and set(res) == {"A"}
+
+
+def test_caller_supplied_processed_ids_set_still_works_without_json():
+    calls = []
+    real_save = ecommerce.save_processed_ids
+    ecommerce.save_processed_ids = lambda *args, **kwargs: calls.append(args)    # must never be called
+    try:
+        inv, done, res = new_session()
+        done.add("PRE")                                      # an ID the caller already knows
+        results = process_all_orders(inv, [m1_order("PRE", 1, "paid"), m1_order("A", 1, "paid")], done, res)
+        assert [r["status"] for r in results] == ["rejected", "paid"] and done == {"PRE", "A"}
+        assert process_order(m1_order("B", 1, "paid"), inv, done, res)["status"] == "paid"
+        process_order(m1_order("C", 1, "pending"), inv, done, res)
+        assert confirm_payment("C", inv, done, res)["status"] == "paid"
+        assert calls == []                                   # without storage_path nothing is saved
+    finally:
+        ecommerce.save_processed_ids = real_save
+
+
+def test_caller_supplied_processed_ids_set_still_works_with_json():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        write_store_text(path, '{"processed_order_ids": ["OLD"]}')
+        inv, done, res = new_session()
+        done.add("PRE")                                      # known to the caller only
+        results = process_all_orders(inv, [m1_order("PRE", 1, "paid"), m1_order("OLD", 1, "paid"),
+                                           m1_order("A", 1, "paid")], done, res, storage_path=path)
+        assert [r["status"] for r in results] == ["rejected", "rejected", "paid"]
+        assert done == {"PRE", "OLD", "A"}                   # the caller's set gets the loaded IDs too
+        assert store_content(path) == {"processed_order_ids": ["A", "OLD"]}   # the file keeps its own IDs
+
+
+def test_json_missing_file_is_handled_safely():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        assert load_processed_ids(path) == set()
+        assert os.listdir(folder) == []                      # loading never creates the file
+        inv, done, res = new_session()
+        assert process_order(m1_order("A", 1, "pending"), inv, done, res, storage_path=path)["status"] == "pending"
+        assert process_order(m1_order("B", 1, "paid"), inv, done, res, storage_path=path)["status"] == "paid"
+        assert store_content(path) == {"processed_order_ids": ["B"]}
+
+
+def test_json_corrupted_file_is_never_treated_as_empty():
+    corrupted = ["", "   ", "{", "not json", '{"processed_order_ids": ["A"', "\x00",
+                 '{"processed_order_ids": ["A"]} extra', "[1, 2"]
+    for text in corrupted:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, STORE_NAME)
+            write_store_text(path, text)
+            before = file_text(path)
+            inv, done, res = new_session()
+            for call in (lambda: load_processed_ids(path),
+                         lambda: process_order(m1_order("A", 1, "paid"), inv, done, res, storage_path=path),
+                         lambda: process_all_orders(inv, [], done, res, storage_path=path),
+                         lambda: process_all_orders(inv, [m1_order("A", 1, "paid")], done, res, storage_path=path),
+                         lambda: confirm_payment("A", inv, done, res, storage_path=path)):
+                try:
+                    call()
+                except ValueError as error:
+                    assert "not valid JSON" in str(error), text
+                else:
+                    raise AssertionError(f"corrupted file {text!r} was accepted")
+            assert file_text(path) == before                 # never overwritten
+            assert inv["M1"]["stock"] == 100 and done == set() and res == {}
+            assert os.listdir(folder) == [STORE_NAME]
+
+
+def test_json_unreadable_file_is_handled_safely():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        with open(path, "wb") as file:
+            file.write(b"\xff\xfe\x00 not utf-8")
+        for target in (path, folder):                        # undecodable bytes, and a folder instead of a file
+            inv, done, res = new_session()
+            try:
+                process_order(m1_order("A", 1, "paid"), inv, done, res, storage_path=target)
+            except ValueError as error:
+                assert "Cannot read" in str(error)
+            else:
+                raise AssertionError(f"{target!r} was accepted")
+            assert inv["M1"]["stock"] == 100 and done == set()
+
+
+def test_json_invalid_stored_data_is_rejected_without_losing_ids():
+    invalid = ["[]", '["A"]', "null", "5", '"A"', "true", "{}", '{"other": ["A"]}',
+               '{"processed_order_ids": "A"}', '{"processed_order_ids": null}', '{"processed_order_ids": {"A": 1}}',
+               '{"processed_order_ids": ["A", 5]}', '{"processed_order_ids": ["A", ""]}',
+               '{"processed_order_ids": ["A", "   "]}', '{"processed_order_ids": [["A"]]}',
+               '{"processed_order_ids": ["A", null]}', '{"processed_order_ids": ["A"], "extra": 1}']
+    for text in invalid:
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, STORE_NAME)
+            write_store_text(path, text)
+            inv, done, res = new_session()
+            for call in (lambda: load_processed_ids(path),
+                         lambda: process_order(m1_order("B", 1, "paid"), inv, done, res, storage_path=path),
+                         lambda: process_all_orders(inv, [m1_order("B", 1, "paid")], done, res, storage_path=path)):
+                try:
+                    call()
+                except ValueError as error:
+                    assert "invalid contents" in str(error), text
+                else:
+                    raise AssertionError(f"invalid data {text!r} was accepted")
+            assert file_text(path) == text.encode() and inv["M1"]["stock"] == 100 and done == set(), text
+
+
+def test_json_valid_stored_data_variants_are_accepted():
+    cases = {'{"processed_order_ids": []}': set(), '{"processed_order_ids": ["A", "A", "B"]}': {"A", "B"},
+             '{"processed_order_ids": ["\\u00d6rder-1"]}': {"\u00d6rder-1"}}
+    for text, expected in cases.items():
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, STORE_NAME)
+            write_store_text(path, text)
+            assert load_processed_ids(path) == expected, text
+
+
+def test_json_existing_ids_are_never_lost_when_new_ones_are_saved():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        write_store_text(path, '{"processed_order_ids": ["OLD2", "OLD1"]}')
+        inv, done, res = new_session()
+        process_order(m1_order("NEW", 1, "paid"), inv, done, res, storage_path=path)
+        assert store_content(path) == {"processed_order_ids": ["NEW", "OLD1", "OLD2"]}
+        process_order(m1_order("MORE", 1, "paid"), inv, done, res, storage_path=path)
+        assert store_content(path) == {"processed_order_ids": ["MORE", "NEW", "OLD1", "OLD2"]}
+
+
+def test_json_write_failure_leaves_a_consistent_state():
+    with tempfile.TemporaryDirectory() as folder:
+        folder_for_later = os.path.join(folder, "later")
+        path = os.path.join(folder_for_later, STORE_NAME)    # this folder does not exist yet: writing fails
+        inv, done, res = new_session(stock=10)
+        process_order(m1_order("A", 6, "pending"), inv, done, res, storage_path=path)
+        snapshot = (repr(inv), repr(res), repr(done))
+        result = process_order(m1_order("A", 6, "paid"), inv, done, res, storage_path=path)
+        assert result["status"] == "rejected" and result["errors"][0].startswith("Could not save processed order ID A")
+        assert result["units"] == {} and result["total"] == 0
+        assert (repr(inv), repr(res), repr(done)) == snapshot            # stock, reservation, processed IDs
+        assert os.listdir(folder) == []
+        # a whole batch fails the same way, one order at a time
+        batch = process_all_orders(inv, [m1_order("X", 1, "paid"), m1_order("Y", 1, "paid")], done, res, storage_path=path)
+        assert [r["status"] for r in batch] == ["rejected", "rejected"]
+        assert (repr(inv), repr(res), repr(done)) == snapshot
+        # once the problem is fixed the very same order can be paid, once
+        os.mkdir(folder_for_later)
+        retry = process_order(m1_order("A", 6, "paid"), inv, done, res, storage_path=path)
+        assert retry["status"] == "paid" and inv["M1"]["stock"] == 4 and res == {} and done == {"A"}
+        assert store_content(path) == {"processed_order_ids": ["A"]}
+
+
+def test_json_interrupted_write_keeps_the_old_file_and_state_intact():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        write_store_text(path, '{"processed_order_ids": ["X"]}')
+        before = file_text(path)
+        inv, done, res = new_session()
+        real_replace = os.replace
+
+        def failing_replace(source, target):
+            raise OSError("disk full")
+        os.replace = failing_replace
+        try:
+            result = process_order(m1_order("A", 2, "paid"), inv, done, res, storage_path=path)
+        finally:
+            os.replace = real_replace
+        assert result["status"] == "rejected" and "disk full" in result["errors"][0]
+        assert file_text(path) == before                      # the old file is intact and still valid
+        assert os.listdir(folder) == [STORE_NAME]             # the temporary file was cleaned up
+        assert inv["M1"]["stock"] == 100 and done == {"X"} and res == {}
+        assert process_order(m1_order("A", 2, "paid"), inv, done, res, storage_path=path)["status"] == "paid"
+        assert store_content(path) == {"processed_order_ids": ["A", "X"]}
+
+
+def test_json_write_failure_during_confirm_payment_keeps_the_order_reserved():
+    with tempfile.TemporaryDirectory() as folder:
+        later = os.path.join(folder, "later")
+        path = os.path.join(later, STORE_NAME)
+        inv, done, res = new_session(stock=10)
+        process_order(m1_order("A", 6, "pending"), inv, done, res)
+        snapshot = (repr(inv), repr(res), repr(done))
+        result = confirm_payment("A", inv, done, res, storage_path=path)
+        assert result["status"] == "rejected" and "Could not save" in result["errors"][0]
+        assert (repr(inv), repr(res), repr(done)) == snapshot
+        os.mkdir(later)
+        assert confirm_payment("A", inv, done, res, storage_path=path)["status"] == "paid"
+        assert inv["M1"]["stock"] == 4 and res == {} and store_content(path) == {"processed_order_ids": ["A"]}
+
+
+def test_json_each_test_file_is_independent():
+    outside = [n for n in os.listdir(".") if n.endswith(".json")]
+    with tempfile.TemporaryDirectory() as folder_one, tempfile.TemporaryDirectory() as folder_two:
+        path_one, path_two = os.path.join(folder_one, STORE_NAME), os.path.join(folder_two, STORE_NAME)
+        assert folder_one != folder_two
+        inv1, done1, res1 = new_session()
+        process_order(m1_order("A", 1, "paid"), inv1, done1, res1, storage_path=path_one)
+        inv2, done2, res2 = new_session()
+        assert process_order(m1_order("A", 1, "paid"), inv2, done2, res2, storage_path=path_two)["status"] == "paid"
+        process_order(m1_order("B", 1, "paid"), inv1, done1, res1, storage_path=path_one)
+        assert store_content(path_one) == {"processed_order_ids": ["A", "B"]}
+        assert store_content(path_two) == {"processed_order_ids": ["A"]}      # not affected by folder one
+    assert not os.path.exists(folder_one) and not os.path.exists(folder_two)  # cleaned up afterwards
+    assert [n for n in os.listdir(".") if n.endswith(".json")] == outside     # nothing leaked into the project
+
+
+def test_json_storage_path_must_be_non_empty_text():
+    for bad in (5, 1.5, True, [], {}, b"ids.json", "", "   "):
+        inv, done, res = new_session()
+        calls = (lambda: load_processed_ids(bad), lambda: save_processed_ids(bad, {"A"}),
+                 lambda: process_order(m1_order("A", 1, "paid"), inv, done, res, storage_path=bad),
+                 lambda: process_all_orders(inv, [], done, res, storage_path=bad),
+                 lambda: confirm_payment("A", inv, done, res, storage_path=bad))
+        for call in calls:
+            try:
+                call()
+            except ValueError as error:
+                assert "storage_path" in str(error), repr(bad)
+            else:
+                raise AssertionError(f"storage_path={bad!r} was accepted")
+        assert inv["M1"]["stock"] == 100 and done == set()
+
+
+def test_json_misspelled_storage_option_is_still_an_unknown_option():
+    inv, done, res = new_session()
+    for name in ("storage_pth", "storagepath", "processed_file"):
+        try:
+            process_order(m1_order("A", 1, "paid"), inv, done, res, **{name: "x.json"})
+        except ValueError as error:
+            assert "Unknown option" in str(error)
+        else:
+            raise AssertionError(name)
+    assert inv["M1"]["stock"] == 100
+
+
+def test_json_storage_does_not_change_results_or_reports():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        plain_inv, stored_inv = fresh_inventory(), fresh_inventory()
+        plain = process_all_orders(plain_inv, get_starter_orders(), set(), {})
+        stored = process_all_orders(stored_inv, get_starter_orders(), set(), {}, storage_path=path)
+        assert repr(plain) == repr(stored) and stocks(plain_inv) == stocks(stored_inv)
+        assert format_report(build_report(plain, plain_inv)) == format_report(build_report(stored, stored_inv))
+        assert store_content(path) == {"processed_order_ids": ["ORD001", "ORD002"]}   # the pending ORD003 is not saved
+
+
+# =========================================================================
+# Type hints: every function is annotated, signatures are unchanged and the
+# hints are only documentation (nothing is enforced at run time)
+# =========================================================================
+T = typing
+NUMBER = T.Union[int, float]
+INV = T.Dict[str, T.Dict[str, T.Any]]
+ITEM = T.Dict[str, T.Any]
+ORDER = T.Dict[str, T.Any]
+UNITS = T.Dict[str, int]
+AMOUNTS = T.Dict[str, float]
+RESULT = T.Dict[str, T.Any]
+RES = T.Dict[str, T.Dict[str, T.Any]]
+REPORT = T.Dict[str, T.Any]
+OPTIONS = T.Dict[str, bool]
+
+# Parameters and return type of each of the 44 functions, written out by hand.
+EXPECTED_ANNOTATIONS = {
+    "get_starter_products": ({}, INV),
+    "build_order": ({"order_id": str, "customer": str, "items": T.List[T.Tuple[str, int]], "payment_status": str}, ORDER),
+    "get_starter_orders": ({}, T.List[ORDER]),
+    "non_empty_text": ({"value": T.Any}, bool),
+    "is_positive_int": ({"value": T.Any}, bool),
+    "is_valid_price": ({"value": T.Any}, bool),
+    "is_valid_stock": ({"value": T.Any}, bool),
+    "validate_product": ({"product_id": T.Any, "product": T.Any}, T.List[str]),
+    "prepare_inventory": ({"products": T.Any}, T.Tuple[INV, T.List[str]]),
+    "normalize_status": ({"status": T.Any}, T.Optional[str]),
+    "reserved_units_for": ({"reservations": RES, "exclude_order_id": T.Any}, UNITS),
+    "validate_items": ({"items": T.Any, "inventory": INV, "reserved_units": T.Optional[UNITS]}, T.Tuple[T.List[str], UNITS]),
+    "validate_order": ({"order": T.Any, "inventory": INV, "seen_ids": T.Set[str], "reservations": T.Optional[RES]},
+                       T.Tuple[T.List[str], UNITS, T.Optional[str]]),
+    "round_half_up": ({"value": __import__("decimal").Decimal}, int),
+    "to_cents": ({"amount": NUMBER}, int),
+    "to_dollars": ({"cents": int}, float),
+    "add_money": ({"amounts": NUMBER}, float),
+    "calculate_subtotal_cents": ({"units": UNITS, "inventory": INV}, int),
+    "calculate_subtotal": ({"units": UNITS, "inventory": INV}, float),
+    "get_discount_rate": ({"subtotal": NUMBER}, NUMBER),
+    "get_shipping_cost": ({"subtotal": NUMBER}, int),
+    "empty_amounts": ({}, AMOUNTS),
+    "calculate_order_amounts": ({"units": UNITS, "inventory": INV, "include_shipping": bool, "apply_discount": bool}, AMOUNTS),
+    "read_options": ({"options": T.Dict[str, T.Any]}, OPTIONS),
+    "describe_order": ({"order": T.Any}, T.Tuple[str, str]),
+    "make_result": ({"order_id": str, "customer": str, "status": str, "errors": T.List[str], "units": UNITS,
+                     "amounts": AMOUNTS, "items": T.Optional[T.List[ITEM]]}, RESULT),
+    "reduce_stock": ({"units": UNITS, "inventory": INV}, None),
+    "reserve_stock": ({"order_id": str, "customer": str, "units": UNITS, "items": T.List[ITEM], "reservations": RES}, None),
+    "release_pending_order": ({"order_id": T.Any, "reservations": RES, "new_status": str}, RESULT),
+    "check_storage_path": ({"storage_path": T.Any}, str),
+    "load_processed_ids": ({"storage_path": T.Any}, T.Set[str]),
+    "save_processed_ids": ({"storage_path": T.Any, "order_ids": T.Iterable[str]}, None),
+    "persist_paid_order": ({"order_id": str, "units": UNITS, "inventory": INV, "storage_path": T.Optional[str],
+                            "stored_ids": T.Set[str]}, T.Optional[str]),
+    "process_order": ({"order": T.Any, "inventory": INV, "seen_ids": T.Set[str], "reservations": T.Optional[RES],
+                       "storage_path": T.Optional[str], "options": T.Any}, RESULT),
+    "process_all_orders": ({"inventory": INV, "orders": T.List[T.Any], "processed_ids": T.Optional[T.Set[str]],
+                            "reservations": T.Optional[RES], "storage_path": T.Optional[str], "options": T.Any}, T.List[RESULT]),
+    "confirm_payment": ({"order_id": T.Any, "inventory": INV, "seen_ids": T.Set[str], "reservations": RES,
+                         "storage_path": T.Optional[str], "options": T.Any}, RESULT),
+    "cancel_pending_order": ({"order_id": T.Any, "reservations": RES}, RESULT),
+    "expire_pending_order": ({"order_id": T.Any, "reservations": RES}, RESULT),
+    "find_top": ({"totals": T.Dict[str, NUMBER]}, T.Tuple[T.List[str], NUMBER]),
+    "build_report": ({"results": T.List[RESULT], "inventory": INV, "low_stock_threshold": int}, REPORT),
+    "format_report": ({"report": REPORT}, str),
+    "print_order_results": ({"results": T.List[RESULT]}, None),
+    "print_inventory": ({"inventory": INV}, None),
+    "main": ({}, None),
+}
+
+# Parameter names, order and defaults exactly as they were BEFORE the type hints were added.
+EXPECTED_SIGNATURES = {
+    "get_starter_products": "",
+    "build_order": "order_id, customer, items, payment_status",
+    "get_starter_orders": "",
+    "non_empty_text": "value",
+    "is_positive_int": "value",
+    "is_valid_price": "value",
+    "is_valid_stock": "value",
+    "validate_product": "product_id, product",
+    "prepare_inventory": "products",
+    "normalize_status": "status",
+    "reserved_units_for": "reservations, exclude_order_id=None",
+    "validate_items": "items, inventory, reserved_units=None",
+    "validate_order": "order, inventory, seen_ids, reservations=None",
+    "round_half_up": "value",
+    "to_cents": "amount",
+    "to_dollars": "cents",
+    "add_money": "*amounts",
+    "calculate_subtotal_cents": "units, inventory",
+    "calculate_subtotal": "units, inventory",
+    "get_discount_rate": "subtotal",
+    "get_shipping_cost": "subtotal",
+    "empty_amounts": "",
+    "calculate_order_amounts": "units, inventory, include_shipping=True, apply_discount=True",
+    "read_options": "options",
+    "describe_order": "order",
+    "make_result": "order_id, customer, status, errors, units, amounts, items=None",
+    "reduce_stock": "units, inventory",
+    "reserve_stock": "order_id, customer, units, items, reservations",
+    "release_pending_order": "order_id, reservations, new_status",
+    "check_storage_path": "storage_path",
+    "load_processed_ids": "storage_path",
+    "save_processed_ids": "storage_path, order_ids",
+    "persist_paid_order": "order_id, units, inventory, storage_path, stored_ids",
+    "process_order": "order, inventory, seen_ids, reservations=None, storage_path=None, **options",
+    "process_all_orders": "inventory, orders, processed_ids=None, reservations=None, storage_path=None, **options",
+    "confirm_payment": "order_id, inventory, seen_ids, reservations, storage_path=None, **options",
+    "cancel_pending_order": "order_id, reservations",
+    "expire_pending_order": "order_id, reservations",
+    "find_top": "totals",
+    "build_report": "results, inventory, low_stock_threshold=10",
+    "format_report": "report",
+    "print_order_results": "results",
+    "print_inventory": "inventory",
+    "main": "",
+}
+
+
+def module_functions():
+    return {name: value for name, value in vars(ecommerce).items()
+            if inspect.isfunction(value) and value.__module__ == ecommerce.__name__}
+
+
+def signature_text(function):
+    parts = []
+    for parameter in inspect.signature(function).parameters.values():
+        prefix = "*" if parameter.kind == parameter.VAR_POSITIONAL else "**" if parameter.kind == parameter.VAR_KEYWORD else ""
+        default = "" if parameter.default is parameter.empty else "=" + repr(parameter.default)
+        parts.append(prefix + parameter.name + default)
+    return ", ".join(parts)
+
+
+def test_types_all_44_functions_are_fully_annotated():
+    functions = module_functions()
+    assert len(functions) == 44
+    for name, function in functions.items():
+        signature = inspect.signature(function)
+        assert signature.return_annotation is not inspect.Signature.empty, f"{name}: no return annotation"
+        for parameter in signature.parameters.values():
+            assert parameter.annotation is not inspect.Parameter.empty, f"{name}({parameter.name}): not annotated"
+
+
+def test_types_every_def_in_the_source_is_annotated_including_the_nested_one():
+    tree = ast.parse(inspect.getsource(ecommerce))
+    definitions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+    assert len(definitions) == 45 and "handle_order" in [d.name for d in definitions]   # 44 + 1 nested helper
+    for node in definitions:
+        assert node.returns is not None, f"{node.name}: no return annotation"
+        arguments = node.args
+        every_argument = arguments.posonlyargs + arguments.args + arguments.kwonlyargs if hasattr(arguments, "posonlyargs") \
+            else arguments.args + arguments.kwonlyargs
+        every_argument += [a for a in (arguments.vararg, arguments.kwarg) if a is not None]
+        for argument in every_argument:
+            assert argument.annotation is not None, f"{node.name}({argument.arg}): not annotated"
+
+
+def test_types_expected_annotations_of_every_function():
+    functions = module_functions()
+    assert set(functions) == set(EXPECTED_ANNOTATIONS)        # also fails if a function is added or removed
+    for name, (expected_parameters, expected_return) in EXPECTED_ANNOTATIONS.items():
+        signature = inspect.signature(functions[name])
+        actual = {p.name: p.annotation for p in signature.parameters.values()}
+        assert actual == expected_parameters, f"{name}: parameter annotations differ"
+        assert signature.return_annotation == expected_return, f"{name}: return annotation differs"
+
+
+def test_types_annotations_resolve_with_the_typing_module():
+    for name, function in module_functions().items():
+        hints = T.get_type_hints(function)                     # raises if an annotation cannot be resolved
+        assert "return" in hints, name
+        assert set(inspect.signature(function).parameters) <= set(hints), name
+
+
+def test_types_type_aliases_are_defined():
+    assert ecommerce.Number == NUMBER
+    assert ecommerce.Product == T.Dict[str, T.Any] and ecommerce.Item == ITEM and ecommerce.Order == ORDER
+    assert ecommerce.Inventory == INV and ecommerce.Units == UNITS and ecommerce.Amounts == AMOUNTS
+    assert ecommerce.Result == RESULT and ecommerce.Reservation == T.Dict[str, T.Any] and ecommerce.Reservations == RES
+    assert ecommerce.Report == REPORT and ecommerce.Options == OPTIONS
+
+
+def test_types_parameter_names_order_and_defaults_are_unchanged():
+    functions = module_functions()
+    assert set(functions) == set(EXPECTED_SIGNATURES)
+    for name, expected in EXPECTED_SIGNATURES.items():
+        assert signature_text(functions[name]) == expected, name
+
+
+def test_types_hints_are_not_enforced_at_run_time():
+    # wrong argument types must behave exactly as before: no TypeError raised by the hints
+    assert ecommerce.non_empty_text(5) is False and ecommerce.is_positive_int("3") is False
+    assert ecommerce.is_valid_price("10") is False and ecommerce.is_valid_stock(2.5) is False
+    odd = build_order(5, None, [("P1", "x")], 3.5)              # hinted str / str / list of (str, int) / str
+    assert odd == {"order_id": 5, "customer": None, "items": [{"product_id": "P1", "quantity": "x"}],
+                   "payment_status": 3.5}
+    inv, done, res = reservation_setup()
+    for bad_order in (None, 42, "text", ["x"], {"order_id": 1}):  # hinted Any: malformed input is rejected, not a crash
+        assert process_order(bad_order, inv, done, res)["status"] == "rejected"
+    assert ecommerce.to_cents(10) == 1000 and ecommerce.to_cents(10.5) == 1050
+    assert ecommerce.add_money(1, 2.5) == 3.5
+    assert inv["M1"]["stock"] == 10 and res == {} and done == set()
+
+
+def test_types_module_compiles_and_uses_only_the_standard_library():
+    source = inspect.getsource(ecommerce)
+    compile(source, "ecommerce.py", "exec")                      # the compilation check
+    tree = ast.parse(source)
+    imported = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module.split(".")[0])
+    assert imported == {"json", "os", "tempfile", "decimal", "typing"}
+    assert not [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]     # still no classes
+
+
+def test_types_features_still_work_with_the_hints():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, STORE_NAME)
+        inv, done, res = reservation_setup()
+        assert submit(m1_order("A", 6, "pending"), inv, done, res, storage_path=path)["status"] == "pending"
+        assert inv["M1"]["stock"] == 10 and res["A"]["units"] == {"M1": 6}            # reserved, not deducted
+        assert submit(m1_order("B", 6, "pending"), inv, done, res)["status"] == "rejected"   # no overselling
+        paid = confirm_payment("A", inv, done, res, storage_path=path)
+        assert paid["status"] == "paid" and inv["M1"]["stock"] == 4 and res == {}
+        assert store_content(path) == {"processed_order_ids": ["A"]}                   # persisted
+        assert confirm_payment("A", inv, done, res, storage_path=path)["status"] == "rejected"   # duplicate
+        submit(m1_order("C", 2, "pending"), inv, done, res)
+        assert cancel_pending_order("C", res)["status"] == "cancelled" and expire_pending_order("C", res)["status"] == "unchanged"
+        results = process_all_orders(fresh_inventory(), get_starter_orders(), set(), {})
+        assert build_report(results, fresh_inventory())["total_revenue"] == 1490.0
 
 
 # ------------------------------------------------------------------- runner

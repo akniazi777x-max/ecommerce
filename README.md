@@ -1,102 +1,137 @@
 # E-Commerce Order Processing System
 
-A small console program written in core Python (no classes, no external libraries, no database).
-It validates orders, calculates discounts and shipping, updates stock for paid orders,
-and prints a sales report.
+A console-based order processing system written in core Python. It uses functions, standard-library modules only, and no classes, external libraries, databases, APIs, or frameworks.
 
-## Required Python version
+The program validates orders, calculates discounts and shipping, manages inventory and pending stock reservations, handles payment confirmation, prevents duplicate orders, optionally persists processed order IDs in JSON, and generates a sales report.
 
-Python 3.7 or newer (developed and tested with Python 3.12).
+## Requirements
 
-## How to run
+- Python 3.7 or newer.
+- No third-party packages are required.
 
-```
+## How to Run
+
+Run the main program:
+
+```bash
 python ecommerce.py
 ```
 
-## How to run the tests
+Run the complete test suite:
 
-```
+```bash
 python test_ecommerce.py
 ```
 
-Each test prints `PASS` or `FAIL`, followed by a summary line such as `65/65 tests passed`.
+Expected test result for the current version:
 
-## Business rules
+```text
+133/133 tests passed
+```
 
-**Validation** - an order is rejected (and never changes stock) if it has: an empty or invalid order ID,
-an empty or invalid customer name, no items, an unknown product ID, a quantity that is not a positive whole
-number, more quantity than is in stock (the same product on several lines is added together), or a payment
-status other than `paid` / `pending`. A malformed order never stops the rest of the batch.
+Check Python syntax and compilation:
 
-**Catalog** - a product needs a finite price of zero or more and a whole-number stock of zero or more
-(booleans, NaN, infinity, negative numbers and other types are rejected).
+```bash
+python -m py_compile ecommerce.py test_ecommerce.py
+```
 
-**Maximum order amount** - an order whose subtotal (price x quantity, before discount) is above $1,000,000,000,000
-is rejected like any other invalid order: stock is not changed and the remaining orders are still processed.
+## Business Rules
 
-**Discount** (on the subtotal)
+**Validation**
+
+Orders are rejected safely if they contain an invalid order ID, invalid customer name, no items, unknown product IDs, invalid quantities, insufficient available stock, or an invalid payment status. A malformed order does not stop the remaining batch.
+
+**Catalog**
+
+Product prices must be finite and non-negative. Stock must be a non-negative whole number. Invalid values, including booleans, NaN, infinity, and negative values, are rejected.
+
+**Discounts**
+
+Discounts are calculated on the order subtotal:
 
 | Subtotal | Discount |
-|---|---|
-| $1000 or more | 15% |
+|---|---:|
+| $1,000 or more | 15% |
 | $500 or more | 10% |
 | $200 or more | 5% |
-| below $200 | 0% |
+| Below $200 | 0% |
 
-**Shipping** - free when the subtotal is $500 or more, otherwise $20.
+**Shipping**
 
-**Payment** - only `paid` orders count as completed. `pending` and rejected orders add nothing to revenue,
-discount or shipping totals and never change stock.
+Shipping is free when the subtotal is $500 or more. Otherwise, the shipping fee is $20.
 
-**Inventory** - stock is reduced only when a paid order is processed successfully.
+**Payment**
 
-**Duplicate orders** - an order ID that was already processed successfully (paid) is rejected before any
-stock is deducted. A pending order is not "processed", so the same ID may later be paid, once.
-To keep this protection across several `process_all_orders` calls, pass the same set of IDs each time.
+Only successfully paid orders contribute to revenue, discounts, and shipping collected. Pending and rejected orders do not contribute to these totals.
 
-**Options** - `process_all_orders(..., include_shipping=True/False, apply_discount=True/False)`.
-Only these two names are accepted and the values must be real booleans; anything else raises `ValueError`.
+**Inventory and Pending Reservations**
 
-**Money** - calculated in whole cents with Decimal rounding (halves round up), so there is no floating-point error.
+- Paid orders reduce inventory only after successful processing.
+- Accepted pending orders reserve their required quantities.
+- Reservations prevent other orders from using the same unavailable stock.
+- Pending reservations do not immediately deduct physical inventory.
+- `confirm_payment()` converts a valid reservation into a paid order and deducts stock exactly once.
+- `cancel_pending_order()` releases a pending reservation without deducting inventory.
+- `expire_pending_order()` releases a pending reservation in the same way as cancellation.
+- A reservation can only be used once.
 
-**Revenue** - the merchandise amount of paid orders after discounts, **excluding shipping** (subtotal minus discount).
-Shipping charges are never part of revenue; they are reported separately as "Total Shipping".
-(Sample: revenue $1,490.00 + shipping $20.00 = $1,510.00 paid by customers.)
+Pass the same reservations dictionary to calls that need to share pending-order reservations.
 
-**Report** - total, paid, pending and rejected orders; revenue (excluding shipping), discount and shipping totals;
-top customer (by total amount paid, shipping included); top-selling product (by units in paid orders, ties are all listed); products with stock of 10 or less.
+**Duplicate Order Protection**
 
-## Expected sample console output
+Successfully paid order IDs are remembered to prevent duplicate processing. Pending and rejected orders are not marked as successfully processed. A pending order can later be paid using its matching order ID and reservation.
 
-```
-Order processing results:
-  ORD001 (Ali): PAID | subtotal $1,250.00, discount $187.50, shipping $0.00, total $1,062.50
-  ORD002 (Ahmed): PAID | subtotal $450.00, discount $22.50, shipping $20.00, total $447.50
-  ORD003 (Ali): PENDING
+Pass the same processed IDs set to later calls when duplicate protection needs to be shared across calls.
 
-Inventory after processing:
-  P001: Laptop    stock 9
-  P002: Mouse     stock 48
-  P003: Keyboard  stock 18
-  P004: Monitor   stock 14
+**Optional JSON Persistence**
 
-========== SALES REPORT ==========
+Persistent duplicate protection is available through the optional `storage_path` argument in `process_order()`, `process_all_orders()`, and `confirm_payment()`.
 
-Total Orders: 3
-Paid Orders: 2
-Pending Orders: 1
-Rejected Orders: 0
+- Successfully paid order IDs are saved in a JSON file.
+- Later calls can load previously saved IDs to prevent duplicate payments.
+- Pending and rejected order IDs are not saved.
+- A missing JSON file is treated as an empty store.
+- Corrupt, unreadable, or invalid stored data raises `ValueError` rather than silently discarding duplicate protection.
+- Writes use a temporary file and atomic replacement.
+- If saving fails during payment processing, the operation is rolled back so inventory and reservation state remain consistent.
 
-Total Revenue: $1,490.00
-Total Discount: $210.00
-Total Shipping: $20.00
+JSON persistence is optional. Without `storage_path`, no JSON file is read or written.
 
-Top Customer: Ali
-Top Selling Product: Mouse, Keyboard (tie, 2 units each)
+**Money Calculations**
 
-Low Stock Products:
-- Laptop (P001): 9 left
+Money calculations use integer cents and `Decimal` with `ROUND_HALF_UP` rounding to avoid floating-point calculation drift.
 
-==================================
-```
+**Revenue**
+
+Revenue is the merchandise amount of successfully paid orders after discounts, excluding shipping:
+
+`Revenue = Subtotal - Discount`
+
+Shipping is reported separately as total shipping collected.
+
+**Reports**
+
+The sales report includes total, paid, pending, and rejected orders; revenue; discounts; shipping; top customer; top-selling products (including ties); and low-stock products.
+
+**Options**
+
+`process_all_orders()` supports `include_shipping` and `apply_discount` options. Only these option names are accepted, and their values must be real booleans.
+
+**Type Hints**
+
+The project includes Python type hints throughout its functions, including the nested helper function. Type aliases describe the dictionary-based data structures. Type hints document expected types for readers and tools; they do not enforce types at runtime.
+
+## Testing
+
+The test suite contains 133 tests covering:
+
+- Order validation and malformed input.
+- Discounts, shipping, and money rounding.
+- Inventory updates and overselling prevention.
+- Pending stock reservations and payment confirmation.
+- Reservation cancellation and expiry.
+- Duplicate order protection.
+- JSON persistence, corrupted files, and write failures.
+- Reporting, edge cases, and type annotations.
+
+All 133 tests pass in the current tested version.
